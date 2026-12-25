@@ -48,8 +48,8 @@ Data       getQuote · multiQuotes · getDepth · history · indicator ·
            symbol · optionSymbol · expiry · intervals · optionChain ·
            syntheticFuture · holidays · timings · calendar
 Streaming  subscribeLtp · subscribeQuote · subscribeDepth · unsubscribe
-Utility    log · telegramAlert · whatsappAlert · variable · mathExpression ·
-           httpRequest · delay · waitUntil · group
+Utility    log · telegramAlert · whatsappAlert · slackAlert · discordAlert ·
+           variable · mathExpression · httpRequest · delay · waitUntil · group
 ```
 
 ### Capabilities Flow does NOT have
@@ -832,7 +832,7 @@ on. Every underlying in the table above decides both by name:
 |---|---|---|
 | NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50 | `NSE_INDEX` (the index level) | `NFO` |
 | SENSEX, BANKEX, SENSEX50 | `BSE_INDEX` (the index level) | `BFO` |
-| GOLD, GOLDM, SILVER, SILVERM, CRUDEOIL, CRUDEOILM, NATURALGAS, NATGASMINI, COPPER, ZINC, MCXBULLDEX | `MCX` (the **near-month future**) | `MCX` |
+| GOLD, GOLDM, SILVER, SILVERM, CRUDEOIL, CRUDEOILM, NATURALGAS, NATGASMINI, COPPER, ZINC, MCXBULLDEX | `MCX` (the **future the expiry's options are written on**) | `MCX` |
 
 MCX differs from the equity segments in two ways that matter when writing a
 workflow by hand:
@@ -840,9 +840,11 @@ workflow by hand:
 - **There is no separate derivatives exchange.** NFO is to NSE what nothing is
   to MCX - the future, the option and the quote all live on `MCX`.
 - **There is no spot instrument.** `CRUDEOIL` on its own is not a tradable
-  symbol, so the ATM strike is priced off the nearest unexpired future
-  (`CRUDEOIL21SEP26FUT`), resolved automatically. If no unexpired future exists
-  the node fails rather than guessing a reference price.
+  symbol, so the ATM strike is priced off the future the chosen expiry's
+  options are written on, resolved automatically: the first future expiring on
+  or after the option, so a `17NOV26` leg reads `CRUDEOIL19NOV26FUT` even while
+  the October future is still trading. If no such future is listed the node
+  fails rather than guessing a reference price.
 
 The `exchange` field is a **fallback, not an override**: it is read only when
 `underlying` is not one of the names above, which is how you reach a stock
@@ -852,8 +854,10 @@ underlying always wins, so a workflow whose `exchange` still holds the node
 default cannot misroute a SENSEX or CRUDEOIL order.
 
 `quantity` is in **lots** for every underlying. The lot size comes from the
-master contract, and most MCX option contracts carry a lot size of 1, so one lot
-is one contract there.
+master contract, so one lot of CRUDEOIL is 100 barrels on every broker. Kite
+reports `lot_size = 1` for MCX because it counts order quantity in contracts;
+`broker/zerodha` writes the real lot and converts at its own API boundary, so
+nothing here has to know that.
 
 #### optionsMultiOrder - Multi-Leg Options Strategy
 
@@ -1688,7 +1692,7 @@ Useful interpolations: `{{orders.data.orders[0].orderid}}`,
   "data": {
     "symbol": "NIFTY30DEC25FUT",
     "exchange": "NFO",
-    "quantity": 75,
+    "quantity": 65,
     "price": 0,
     "product": "NRML",
     "action": "BUY",
@@ -1751,6 +1755,48 @@ Sends a WhatsApp message via the paired bot device. Requires pairing from the
   "type": "whatsappAlert",
   "position": { "x": 100, "y": 300 },
   "data": { "to": "", "message": "Order placed: {{ord.orderid}}" }
+}
+```
+
+#### slackAlert - Slack Alert
+
+Posts to the Slack incoming webhook saved on the `/slack` page. Slack must be
+switched on at `/alerts`; otherwise the node fails and the run log names the
+missing step. There is no recipient field: the webhook decides the channel. The
+post is queued, so the node does not wait for Slack. A message over 4000
+characters (counted before Slack escapes `&`, `<` and `>`) is shortened to
+fit, ending in `...`.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `message` | string | - | Supports `{{vars}}`. |
+
+```json
+{
+  "id": "node_3",
+  "type": "slackAlert",
+  "position": { "x": 100, "y": 300 },
+  "data": { "message": "Order placed: {{ord.orderid}}" }
+}
+```
+
+#### discordAlert - Discord Alert
+
+Posts to the Discord webhook saved on the `/discord` page, under the same rules
+as `slackAlert`: Discord switched on at `/alerts`, no recipient field, queued.
+A message over 2000 characters is shortened to fit. Mentions are never
+resolved, so `@everyone` in a message pings nobody.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `message` | string | - | Supports `{{vars}}`. |
+
+```json
+{
+  "id": "node_3",
+  "type": "discordAlert",
+  "position": { "x": 100, "y": 300 },
+  "data": { "message": "Order placed: {{ord.orderid}}" }
 }
 ```
 
@@ -1993,7 +2039,7 @@ guard that refuses to run live.
 | `expiry` | `{status, message, data: ["04-AUG-26", ...]}` | `{{e.data[0]}}` |
 | `optionSymbol` | `{status, symbol, exchange, lotsize, tick_size, freeze_qty, underlying_ltp}` (**flat, not under `data`**) | `{{os.symbol}}`, `{{os.lotsize}}` |
 | `optionChain` | `{status, underlying, underlying_ltp, expiry_date, atm_strike, chain: [{strike, ce: {...}, pe: {...}}]}` | `{{ch.atm_strike}}`, `{{ch.chain[0].ce.ltp}}` |
-| `syntheticFuture` | `{status, underlying, expiry, atm_strike, synthetic_future_price, underlying_ltp}` | `{{sf.synthetic_future_price}}` |
+| `syntheticFuture` | `{status, underlying, expiry, atm_strike, synthetic_future_price, forward_source, underlying_ltp}` | `{{sf.synthetic_future_price}}` |
 
 **Condition nodes** do not produce an `outputVariable`; they emit a
 `condition` boolean consumed by edge routing. Reference a condition's *inputs*
@@ -2563,7 +2609,7 @@ Valid `exchange` values across all nodes:
 | `BSE_INDEX` | BSE Indices (same usage as above) |
 | `MCX_INDEX` | MCX sectoral index feeds - MCXBULLDEX, MCXMETLDEX, MCXAGRI (quote only). The tradable MCXBULLDEX futures and options live on `MCX`, not here. |
 | `GLOBAL_INDEX` | Global indices - US30, JAPAN225, HANGSENG, GIFTNIFTY (quote only, Zerodha) |
-| `CRYPTO` | Crypto derivatives (Delta Exchange only) |
+| `CRYPTO` | Crypto spot and derivatives (Delta Exchange and CoinDCX only) |
 
 The index and crypto codes are quote-only or broker-specific; an order node
 using one is accepted by the validator but will be refused by a broker that
@@ -2708,7 +2754,8 @@ funds (outputVariable=f)
   accept `quantity` **in shares**. Check this when generating from a single
   source. The lot size is read from the master contract, never guessed: an
   underlying with no usable lot size fails the node rather than sizing an order
-  on an assumption. Most MCX option contracts carry a lot size of 1.
+  on an assumption. MCX carries its real market lot on every broker, including
+  Zerodha, whose adapter converts to Kite's contract count on the way out.
 
 ---
 

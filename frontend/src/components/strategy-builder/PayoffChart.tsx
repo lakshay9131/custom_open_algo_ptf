@@ -1,7 +1,10 @@
 import type * as PlotlyTypes from 'plotly.js'
 import { useId, useMemo } from 'react'
 import Plot from '@/lib/Plot2D'
+import { plotAxis, plotFrame, plotLook, withAlpha } from '@/lib/plotLook'
 import { lognormalPriceBand, type PayoffResult, type ScenarioState } from '@/lib/strategyMath'
+import { isLightTheme } from '@/lib/trading/chartTheme'
+import { formatIndian, PLOTLY_INDIAN_LOCALE } from '@/lib/trading/format'
 import { useThemeStore } from '@/stores/themeStore'
 
 export interface PayoffChartProps {
@@ -42,6 +45,19 @@ function selectEvenly<T>(items: T[], limit: number): T[] {
   })
 }
 
+// Pixels below the plot area occupied by the x tick labels and the "Underlying
+// Price" title, and the height of the one-line horizontal legend that sits
+// under them. Both are measured from the rendered figure (Plotly places tick
+// labels and an axis title at a fixed pixel offset regardless of figure
+// height), which is why they are pixels and not paper fractions.
+const AXIS_TITLE_BAND_PX = 52
+const LEGEND_ROW_PX = 30
+const BOTTOM_MARGIN_PX = AXIS_TITLE_BAND_PX + LEGEND_ROW_PX
+
+// A sigma caption nearer to the spot line than this fraction of the plotted
+// domain is dropped rather than printed through the spot label.
+const SIGMA_LABEL_CLEARANCE = 0.07
+
 export function PayoffChart({
   title,
   chartIdentity = title,
@@ -55,29 +71,34 @@ export function PayoffChart({
 }: PayoffChartProps) {
   const regionHeadingId = useId()
   const { mode, appMode } = useThemeStore()
-  const isAnalyzer = appMode === 'analyzer'
-  const isDark = mode === 'dark' || isAnalyzer
 
-  const colors = useMemo(
-    () => ({
-      paper: isDark ? (isAnalyzer ? '#1a1530' : '#0f172a') : '#ffffff',
-      bg: isDark ? (isAnalyzer ? '#221a3a' : '#1e293b') : '#f8fafc',
-      text: isDark ? '#e2e8f0' : '#1e293b',
-      mutedText: isDark ? '#94a3b8' : '#64748b',
-      grid: isDark ? 'rgba(148,163,184,0.18)' : 'rgba(15,23,42,0.08)',
-      profit: isDark ? 'rgba(34,197,94,0.22)' : 'rgba(34,197,94,0.18)',
-      loss: isDark ? 'rgba(239,68,68,0.22)' : 'rgba(239,68,68,0.18)',
-      expiryLine: isDark ? '#fb923c' : '#ea580c',
-      tplus0Line: isDark ? '#60a5fa' : '#2563eb',
-      zeroLine: isDark ? 'rgba(226,232,240,0.5)' : 'rgba(15,23,42,0.5)',
-      spotLine: isDark ? '#f472b6' : '#db2777',
-      // Stepped σ bands: inner ±1σ darker, outer ±2σ lighter.
-      sigma1Band: isDark ? 'rgba(148,163,184,0.22)' : 'rgba(100,116,139,0.16)',
-      sigma2Band: isDark ? 'rgba(148,163,184,0.10)' : 'rgba(100,116,139,0.07)',
-      sigmaTick: isDark ? 'rgba(226,232,240,0.35)' : 'rgba(15,23,42,0.3)',
-    }),
-    [isDark, isAnalyzer]
-  )
+  // The shared plot look, so the chart sits in the panel or card around it in
+  // every look: no ground of its own; the expiry curve in ink and the
+  // current-value curve in text 2, since blue and orange mean buy and sell; the
+  // payoff areas in profit and loss, translucent so the grid and the σ bands
+  // read through them.
+  const colors = useMemo(() => {
+    const look = plotLook(mode, appMode)
+    const light = isLightTheme(mode, appMode)
+    return {
+      look,
+      title: look.ink,
+      text: look.text,
+      tick: look.tick,
+      profit: withAlpha(look.profit, light ? 0.18 : 0.22),
+      loss: withAlpha(look.loss, light ? 0.18 : 0.22),
+      expiryLine: look.ink,
+      tplus0Line: look.text,
+      zeroLine: look.line,
+      spotLine: look.tick,
+      spotLabel: look.ink,
+      // Stepped σ bands in text 3: inner ±1σ darker, outer ±2σ lighter, which
+      // on the panel ground come out at about the pressed and raised steps.
+      sigma1Band: withAlpha(look.tick, light ? 0.16 : 0.22),
+      sigma2Band: withAlpha(look.tick, light ? 0.07 : 0.1),
+      sigmaTick: look.quiet,
+    }
+  }, [mode, appMode])
 
   const { data, layout, config } = useMemo(() => {
     const { spot, iv, daysElapsed } = scenario
@@ -256,10 +277,10 @@ export function PayoffChart({
       y: 1.06,
       xref: 'x',
       yref: 'paper',
-      text: `<b>${spot.toFixed(2)}</b>`,
+      text: `<b>${formatIndian(spot, 2)}</b>`,
       showarrow: false,
       yanchor: 'bottom',
-      font: { size: 12, color: colors.spotLine },
+      font: { size: 12, color: colors.spotLabel },
     })
 
     if (b1 && b2) {
@@ -269,8 +290,17 @@ export function PayoffChart({
         { x: b1.upper, text: '+1σ' },
         { x: b2.upper, text: '+2σ' },
       ]
+      // A sigma label whose tick sits almost on the spot line is dropped. Both
+      // rows of text share y=1.06, and the spot label is the widest annotation
+      // on that row, so an adjacent sigma label is printed straight through it
+      // and neither is readable. The dotted sigma tick is still drawn, so the
+      // boundary is not lost, only its caption. The threshold is a fraction of
+      // the plotted domain rather than a price, because the domain width
+      // differs by orders of magnitude between NIFTY and a single stock.
+      const spotLabelClearance = (domainHi - domainLo) * SIGMA_LABEL_CLEARANCE
       for (const s of sigmaLabels) {
         if (!inDomain(s.x)) continue
+        if (Math.abs(s.x - spot) < spotLabelClearance) continue
         annotations.push({
           x: s.x,
           y: 1.06,
@@ -279,7 +309,7 @@ export function PayoffChart({
           text: s.text,
           showarrow: false,
           yanchor: 'bottom',
-          font: { size: 11, color: colors.mutedText },
+          font: { size: 11, color: colors.tick },
         })
       }
     }
@@ -301,7 +331,7 @@ export function PayoffChart({
       // Nudge below the plot area so it sits just under the x-axis labels.
       yshift: -36,
       xshift: -6,
-      font: { size: 10, color: colors.mutedText },
+      font: { size: 10, color: colors.tick },
       opacity: 0.85,
     })
 
@@ -309,33 +339,34 @@ export function PayoffChart({
       uirevision: chartIdentity,
       title: {
         text: title,
-        font: { color: colors.text, size: 14 },
+        font: { color: colors.title, size: 14 },
         // Push title up slightly so the σ / spot label row sits below it.
         y: 0.98,
         yanchor: 'top',
       },
-      paper_bgcolor: colors.paper,
-      plot_bgcolor: colors.bg,
-      font: { color: colors.text, family: 'system-ui, sans-serif' },
+      // No ground of its own, so the panel or card around the chart is its ground;
+      // the mode bar's colours are set because Plotly picks them from that paper.
+      ...plotFrame(colors.look),
       hovermode: 'x unified',
-      hoverlabel: {
-        bgcolor: isDark ? '#0f172a' : '#ffffff',
-        font: { color: colors.text, size: 12 },
-        bordercolor: colors.mutedText,
-      },
-      margin: { l: 70, r: 30, t: 80, b: 50 },
+      margin: { l: 70, r: 30, t: 80, b: BOTTOM_MARGIN_PX },
       showlegend: true,
       legend: {
         orientation: 'h',
         x: 0.5,
         xanchor: 'center',
-        y: -0.18,
+        // Paper units are a fraction of the plot area, not of the figure, so a
+        // constant offset that clears the x-axis title at the default 440px
+        // height lands on top of it at the 300px height the agent's payoff card
+        // uses: "Underlying Price" and "At Expiry" printed through each other.
+        // Deriving the offset from the plot height keeps the gap a fixed number
+        // of pixels at every height this component is rendered at.
+        y: -AXIS_TITLE_BAND_PX / Math.max(height - 80 - BOTTOM_MARGIN_PX, 1),
+        yanchor: 'top',
         font: { color: colors.text, size: 11 },
       },
       xaxis: {
-        title: { text: 'Underlying Price', font: { color: colors.text, size: 12 } },
-        tickfont: { color: colors.text, size: 10 },
-        gridcolor: colors.grid,
+        ...plotAxis(colors.look, 'Underlying Price'),
+        tickformat: ',',
         zeroline: false,
         // Deliberately autoranged rather than pinned to [xs[0], xs.at(-1)].
         // `uirevision` only preserves a user's zoom while the supplied value of
@@ -349,11 +380,9 @@ export function PayoffChart({
         autorange: true,
       },
       yaxis: {
-        title: { text: 'Profit / Loss', font: { color: colors.text, size: 12 } },
-        tickfont: { color: colors.text, size: 10 },
-        gridcolor: colors.grid,
+        ...plotAxis(colors.look, 'Profit / Loss'),
+        tickformat: ',',
         zeroline: true,
-        zerolinecolor: colors.zeroLine,
         zerolinewidth: 1,
       },
       shapes,
@@ -364,6 +393,7 @@ export function PayoffChart({
       data: traces,
       layout: chartLayout,
       config: {
+        ...PLOTLY_INDIAN_LOCALE,
         displayModeBar: true,
         displaylogo: false,
         modeBarButtonsToRemove: ['pan2d', 'select2d', 'lasso2d', 'autoScale2d', 'toggleSpikelines'],
@@ -379,8 +409,8 @@ export function PayoffChart({
     title,
     chartIdentity,
     colors,
-    isDark,
     formatCurrency,
+    height,
   ])
 
   const representativeSelection = useMemo(() => {

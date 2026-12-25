@@ -278,8 +278,8 @@ describe('P&L formatting', () => {
   // The two rules differ on purpose. A list is scanned, so a strategy that has
   // not traded should read as blank rather than as a real zero; a detail page
   // is read, so there a zero is a measurement.
-  it('renders zero as an em dash in the list and as 0.00 on the detail page', () => {
-    expect(formatListPnl(0)).toBe('—')
+  it('renders zero as the missing mark in the list and as 0.00 on the detail page', () => {
+    expect(formatListPnl(0)).toBe('--')
     expect(formatPnl(0)).toBe('0.00')
   })
 
@@ -290,11 +290,11 @@ describe('P&L formatting', () => {
     expect(formatPnl(-3)).toBe('-3.00')
   })
 
-  it('renders an absent figure as an em dash in both', () => {
-    expect(formatListPnl(null)).toBe('—')
-    expect(formatListPnl(undefined)).toBe('—')
-    expect(formatPnl(null)).toBe('—')
-    expect(formatPnl(Number.NaN)).toBe('—')
+  it('renders an absent figure as the missing mark in both', () => {
+    expect(formatListPnl(null)).toBe('--')
+    expect(formatListPnl(undefined)).toBe('--')
+    expect(formatPnl(null)).toBe('--')
+    expect(formatPnl(Number.NaN)).toBe('--')
   })
 })
 
@@ -316,9 +316,9 @@ describe('IST rendering', () => {
     expect(rendered.endsWith('IST')).toBe(true)
   })
 
-  it('renders a missing timestamp as an em dash', () => {
-    expect(formatIst(null)).toBe('—')
-    expect(formatIst(undefined)).toBe('—')
+  it('renders a missing timestamp as the missing mark', () => {
+    expect(formatIst(null)).toBe('--')
+    expect(formatIst(undefined)).toBe('--')
   })
 })
 
@@ -853,6 +853,36 @@ describe('collapseToUnderlyings', () => {
       collapseToUnderlyings([{ symbol: '', name: '', exchange: 'NFO', instrumenttype: '' }], 'X')
     ).toEqual([])
   })
+
+  it('names a cash row by its symbol, not the company behind it', () => {
+    // NSE rows carry the company name in `name`, so collapsing on `name` put
+    // "RELIANCE INDUSTRIES LTD" in the picker and stored it as the underlying.
+    const results = collapseToUnderlyings(
+      [
+        { symbol: 'RELIANCE', name: 'RELIANCE INDUSTRIES LTD', exchange: 'NSE', instrumenttype: 'EQ' },
+        { symbol: 'RELINFRA', name: 'RELIANCE INFRASTRUCTU LTD', exchange: 'NSE', instrumenttype: 'EQ' },
+      ],
+      'RELIANCE'
+    )
+    expect(results.map((result) => result.symbol)).toEqual(['RELIANCE', 'RELINFRA'])
+    expect(results[0].instruments).toBe('EQ')
+  })
+
+  it('names an index row by its symbol, not its description', () => {
+    const results = collapseToUnderlyings(
+      [{ symbol: 'NIFTY', name: 'NIFTY 50', exchange: 'NSE_INDEX', instrumenttype: 'INDEX' }],
+      'NIFTY'
+    )
+    expect(results[0].symbol).toBe('NIFTY')
+  })
+
+  it('still collapses derivative contracts onto their root', () => {
+    const results = collapseToUnderlyings(
+      [{ symbol: 'CRUDEOIL25SEPFUT', name: 'CRUDEOIL', exchange: 'MCX', instrumenttype: 'FUT' }],
+      'CRUDEOIL'
+    )
+    expect(results[0].symbol).toBe('CRUDEOIL')
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -1383,6 +1413,23 @@ describe('lotSizeFromRows', () => {
       )
     ).toBeNull()
     expect(lotSizeFromRows([], 'NIFTY')).toBeNull()
+  })
+
+  it('matches a cash row on its symbol, where the name is the company', () => {
+    expect(
+      lotSizeFromRows(
+        [
+          {
+            symbol: 'RELIANCE',
+            name: 'RELIANCE INDUSTRIES LTD',
+            exchange: 'NSE',
+            instrumenttype: 'EQ',
+            lotsize: 1,
+          },
+        ],
+        'RELIANCE'
+      )
+    ).toBe(1)
   })
 })
 

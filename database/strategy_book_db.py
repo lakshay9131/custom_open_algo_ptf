@@ -207,26 +207,24 @@ def _migrate_add_columns():
 
     create_all() only creates missing *tables*, so an install that already has
     strategy_order_tags would otherwise never gain applied_notional and every
-    query against the model would fail.
+    query against the model would fail. A failure therefore propagates, so the
+    book stays uninitialized and startup retries it.
     """
-    try:
-        from sqlalchemy import inspect, text
+    from sqlalchemy import inspect, text
 
-        inspector = inspect(engine)
-        if "strategy_order_tags" not in inspector.get_table_names():
-            return
-        existing = {c["name"] for c in inspector.get_columns("strategy_order_tags")}
-        with engine.begin() as conn:
-            if "applied_notional" not in existing:
-                conn.execute(
-                    text(
-                        "ALTER TABLE strategy_order_tags "
-                        "ADD COLUMN applied_notional FLOAT NOT NULL DEFAULT 0.0"
-                    )
+    inspector = inspect(engine)
+    if "strategy_order_tags" not in inspector.get_table_names():
+        return
+    existing = {c["name"] for c in inspector.get_columns("strategy_order_tags")}
+    with engine.begin() as conn:
+        if "applied_notional" not in existing:
+            conn.execute(
+                text(
+                    "ALTER TABLE strategy_order_tags "
+                    "ADD COLUMN applied_notional FLOAT NOT NULL DEFAULT 0.0"
                 )
-                logger.info("Strategy book DB: added applied_notional column")
-    except Exception:
-        logger.exception("Strategy book DB: column migration failed")
+            )
+            logger.info("Strategy book DB: added applied_notional column")
 
 
 def _session_date() -> str:
@@ -259,7 +257,13 @@ def record_order_tag(
     if not orderid or not strategy:
         return False
     with _fill_lock:
-        return _record_order_tag_locked(orderid, user_id, strategy, symbol, exchange, product)
+        # Fresh reads, and the session released afterwards, for the reason
+        # given in apply_fill.
+        db_session.expire_all()
+        try:
+            return _record_order_tag_locked(orderid, user_id, strategy, symbol, exchange, product)
+        finally:
+            db_session.remove()
 
 
 def _record_order_tag_locked(
@@ -403,9 +407,21 @@ def apply_fill(
     updates for the same order can run concurrently. Reading the watermark,
     booking the delta and writing the watermark back must be one critical
     section or a duplicate event double-books the fill.
+
+    The lock alone is not enough. The bus runs callbacks on long-lived pool
+    threads, each with its own scoped session, and SQLAlchemy does not refresh
+    an object already in a session's identity map when it is queried again. A
+    worker that loaded this order's tag earlier (a duplicate event that booked
+    nothing and never committed) would read its old watermark, inside the lock,
+    and book the same quantity a second time. So the session is expired before
+    the watermark is read and released afterwards, whichever thread runs this.
     """
     with _fill_lock:
-        return _apply_fill_locked(orderid, filled_quantity, average_price, action)
+        db_session.expire_all()
+        try:
+            return _apply_fill_locked(orderid, filled_quantity, average_price, action)
+        finally:
+            db_session.remove()
 
 
 def _apply_fill_locked(
